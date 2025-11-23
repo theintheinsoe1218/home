@@ -1,0 +1,227 @@
+private double[] normalize(double kyat, double pae, double yway) {
+
+ 
+		if (yway < 0) {
+			double borrow = Math.ceil(Math.abs(yway) / 8);
+			pae -= borrow;
+			yway += borrow * 8;
+		}
+		pae += Math.floor(yway / 8);
+		yway = yway % 8;
+
+
+		if (pae < 0) {
+			double borrow = Math.ceil(Math.abs(pae) / 16);
+			kyat -= borrow;
+			pae += borrow * 16;
+		}
+		kyat += Math.floor(pae / 16);
+		pae = pae % 16;
+
+		return new double[]{kyat, pae, yway};
+	}
+
+
+
+	@Override
+public List<NewPurchaseDto> getNewPurchase(Date fromDate, Date toDate, int supplierId,
+                                           String type, int bankTypeId) {
+
+    Session session = sessionFactory.getCurrentSession();
+    String sqlWhere = "";
+
+    if (supplierId > 0) sqlWhere += "AND p.supplierId = " + supplierId + " ";
+    if (!"ALL".equals(type)) sqlWhere += "AND p.`type`= '" + type + "' ";
+    if (bankTypeId > 0) sqlWhere += "AND t.bankTypeId = " + bankTypeId + " ";
+
+    String sqlOrder = "ORDER BY p.receivedDate, p.purchaseId";
+
+    // ----------------------
+    // Opening qty/pae/yway
+    // ----------------------
+    double openingKyat = 0;
+    double openingPae = 0;
+    double openingYway = 0;
+
+    // Opening balance
+    int openingBalance = 0;
+    int runningBalance = 0;
+
+    String sqlOpening =
+            "SELECT it.qty, it.qtype, it.qtyyway, it.amount, t.payment, p.type " +
+            "FROM purchase p " +
+            "LEFT JOIN itemtransaction it ON it.purchaseId = p.purchaseId " +
+            "LEFT JOIN transaction t ON t.purchaseId = p.purchaseId " +
+            "WHERE p.receivedDate < :fromDate AND p.status = 'DONE'";
+
+    List<Object[]> openList = session.createNativeQuery(sqlOpening)
+            .setParameter("fromDate", fromDate)
+            .getResultList();
+
+    for (Object[] o : openList) {
+
+        int qty = Integer.parseInt(o[0].toString());
+        int qtype = Integer.parseInt(o[1].toString());
+        double yway = (Double) o[2];
+
+        int amount = Integer.parseInt(o[3].toString());
+        int payment = (o[4] != null) ? Integer.parseInt(o[4].toString()) : 0;
+
+        String ptype = o[5].toString();
+
+        // qty logic
+        int sign = ("SALE".equals(ptype) || "RETURN".equals(ptype) || "EXCHANGE".equals(ptype)) ? -1 : 1;
+
+        // balance logic
+        int balSign =
+                ("SALE".equals(ptype) || "EXCHANGE".equals(ptype) || "GET".equals(ptype))
+                        ? 1 : -1;
+
+        int balance = (amount - payment) * balSign;
+
+        // accumulate opening
+        openingKyat += qty * sign;
+        openingPae += qtype * sign;
+        openingYway += yway * sign;
+        openingBalance += balance;
+    }
+
+    openingBalance += runningBalance;
+
+    double[] openingNorm = normalize(openingKyat, openingPae, openingYway);
+    openingKyat = openingNorm[0];
+    openingPae  = openingNorm[1];
+    openingYway = openingNorm[2];
+
+
+    // ------------------------
+    // Main Data Query
+    // ------------------------
+    String sqlData =
+            "SELECT p.purchaseId, p.userAccountId, p.supplierId, ua.profileName, " +
+            "p.remark, p.receivedDate, p.`type`, " +
+            "it.qty, it.qtype, it.qtyyway, it.price, it.amount, " +
+            "t.bankTypeId, b.name AS bankTypeName, t.payment, " +
+            "(it.amount - IFNULL(t.payment,0)) AS balance " +
+            "FROM purchase p " +
+            "LEFT JOIN useraccount ua ON ua.userAccountId = p.supplierId " +
+            "LEFT JOIN itemtransaction it ON it.purchaseId = p.purchaseId " +
+            "LEFT JOIN transaction t ON t.purchaseId = p.purchaseId " +
+            "LEFT JOIN banktype b ON b.bankTypeId = t.bankTypeId " +
+            "WHERE p.receivedDate BETWEEN :fromDate AND :toDate " +
+            "AND p.`status` = 'DONE' ";
+
+
+    List<Object[]> objList = session.createNativeQuery(sqlData + sqlWhere + sqlOrder)
+            .setParameter("fromDate", fromDate)
+            .setParameter("toDate", toDate)
+            .getResultList();
+
+    List<NewPurchaseDto> detailList = new ArrayList<>();
+
+    // running totals
+    double totalKyat = 0, totalPae = 0, totalYway = 0;
+    int totalAmount = 0;
+    int totalPayment = 0;
+    int totalBalance = 0;
+
+    for (Object[] object : objList) {
+
+        int purchaseId = Integer.parseInt(object[0].toString());
+        int supplier = Integer.parseInt(object[2].toString());
+        String supplierName = object[3].toString();
+        String remark = (object[4] != null) ? object[4].toString() : "";
+        Date receivedDate = (Date) object[5];
+        String ptype = object[6].toString();
+
+        // qty logic
+        int sign = ("SALE".equals(ptype) || "RETURN".equals(ptype) || "EXCHANGE".equals(ptype)) ? -1 : 1;
+
+        int qty = sign * Integer.parseInt(object[7].toString());
+        int qtype = sign * Integer.parseInt(object[8].toString());
+        double yway = sign * (Double) object[9];
+
+        int price = Integer.parseInt(object[10].toString());
+        int amount = Integer.parseInt(object[11].toString());
+        int payment = Integer.parseInt(object[14].toString());
+        int rowBalance = Integer.parseInt(object[15].toString());
+
+        // balance sign rule
+        int balSign =
+                ("SALE".equals(ptype) || "EXCHANGE".equals(ptype) || "GET".equals(ptype))
+                        ? 1 : -1;
+
+        rowBalance *= balSign;
+
+        int bbankTypeId = (object[12] != null) ? Integer.parseInt(object[12].toString()) : 0;
+        String bankTypeName = (object[13] != null) ? object[13].toString() : "";
+
+        double[] openRow = normalize(
+                openingKyat + totalKyat,
+                openingPae + totalPae,
+                openingYway + totalYway
+        );
+
+        double[] closeRow = normalize(
+                openingKyat + totalKyat + qty,
+                openingPae + totalPae + qtype,
+                openingYway + totalYway + yway
+        );
+
+        int openingBalanceRow = openingBalance + totalBalance;
+        int closingBalanceRow = openingBalance + totalBalance + rowBalance;
+
+        NewPurchaseDto dto = new NewPurchaseDto(
+                purchaseId, remark, receivedDate, ptype,
+                qty, qtype, yway, price, amount, payment
+        );
+
+        dto.setCustomerDto(new UserAccountDto(supplier, supplierName));
+        dto.setBankTypeDto(new BankTypeDto(bbankTypeId, bankTypeName));
+
+        dto.setOpeningKyat(openRow[0]);
+        dto.setOpeningPae(openRow[1]);
+        dto.setOpeningYway(openRow[2]);
+
+        dto.setClosingKyat(closeRow[0]);
+        dto.setClosingPae(closeRow[1]);
+        dto.setClosingYway(closeRow[2]);
+
+        dto.setOpeningBalance(openingBalanceRow);
+        dto.setClosingBalance(closingBalanceRow);
+        dto.setBalance(rowBalance);
+
+        detailList.add(dto);
+
+        totalKyat += qty;
+        totalPae += qtype;
+        totalYway += yway;
+
+        totalAmount += amount;
+        totalPayment += payment;
+        totalBalance += rowBalance;
+    }
+
+
+    // If no rows return still return opening
+    if (objList.size() == 0) {
+        NewPurchaseDto dto = new NewPurchaseDto();
+
+        double[] openNorm2 = normalize(openingKyat, openingPae, openingYway);
+
+        dto.setOpeningKyat(openNorm2[0]);
+        dto.setOpeningPae(openNorm2[1]);
+        dto.setOpeningYway(openNorm2[2]);
+
+        dto.setClosingKyat(openNorm2[0]);
+        dto.setClosingPae(openNorm2[1]);
+        dto.setClosingYway(openNorm2[2]);
+
+        dto.setOpeningBalance(openingBalance);
+        dto.setClosingBalance(openingBalance);
+
+        detailList.add(dto);
+    }
+
+    return detailList;
+}
